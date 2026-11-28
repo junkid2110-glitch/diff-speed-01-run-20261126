@@ -28,19 +28,98 @@ fn tick(_phase: u32) {
     }
 }
 
+// ------------------------------------------------------------------ memory: one arena, reset per case
+//
+// A bump allocator: memory grows in large steps (few memory.grow calls), and every case's buffers are carved from
+// the same place, so the pages one case touched are reused by the next instead of faulting in fresh ones.
+
+use core::alloc::{GlobalAlloc, Layout};
+
+struct Arena;
+static mut BASE: usize = 0;
+static mut TOP: usize = 0;
+static mut END: usize = 0;
+static mut LAST: usize = 0;
+
+const PAGE: usize = 65536;
+const STEP: usize = 32 << 20;
+
+unsafe fn arena_room(e: usize) -> bool {
+    if e <= END {
+        return true;
+    }
+    let pages = ((e - END).max(STEP) + PAGE - 1) / PAGE;
+    if core::arch::wasm32::memory_grow(0, pages) == usize::MAX {
+        return false;
+    }
+    END += pages * PAGE;
+    true
+}
+
+unsafe fn arena_reset_all() {
+    if BASE == 0 {
+        BASE = core::arch::wasm32::memory_size(0) * PAGE;
+        END = BASE;
+    }
+    TOP = BASE;
+    LAST = 0;
+}
+
+unsafe impl GlobalAlloc for Arena {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        if BASE == 0 {
+            arena_reset_all();
+        }
+        let a = l.align();
+        let p = (TOP + a - 1) & !(a - 1);
+        let e = p + l.size();
+        if !arena_room(e) {
+            return core::ptr::null_mut();
+        }
+        TOP = e;
+        LAST = p;
+        p as *mut u8
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        if p as usize == LAST && LAST + l.size() == TOP {
+            TOP = LAST;
+            LAST = 0;
+        }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+        if p as usize == LAST && LAST + l.size() == TOP {
+            if !arena_room(LAST + new) {
+                return core::ptr::null_mut();
+            }
+            TOP = LAST + new;
+            return p;
+        }
+        let q = self.alloc(Layout::from_size_align_unchecked(new, l.align()));
+        if !q.is_null() {
+            core::ptr::copy_nonoverlapping(p, q, l.size().min(new));
+        }
+        q
+    }
+}
+
+#[global_allocator]
+static ALLOC: Arena = Arena;
+
 static mut INPUT: Vec<u8> = Vec::new();
 static mut OUTPUT: Vec<u8> = Vec::new();
 
-/// Room for `len` input bytes; returns where JavaScript writes them.
+/// Room for `len` input bytes; returns where JavaScript writes them. Starts the arena afresh: nothing an earlier
+/// call allocated is used again.
 #[no_mangle]
 pub extern "C" fn input_ptr(len: usize) -> *mut u8 {
     unsafe {
-        let v = &mut *core::ptr::addr_of_mut!(INPUT);
-        v.clear();
-        v.reserve(len + 64);
+        arena_reset_all();
+        let mut v: Vec<u8> = Vec::with_capacity(len + 64);
         v.set_len(len + 64);
         core::ptr::write_bytes(v.as_mut_ptr().add(len), b' ', 64);
-        v.as_mut_ptr()
+        let p = v.as_mut_ptr();
+        core::ptr::write(core::ptr::addr_of_mut!(INPUT), v);
+        p
     }
 }
 
@@ -53,21 +132,26 @@ pub extern "C" fn output_ptr() -> *const u8 {
 #[no_mangle]
 pub extern "C" fn solve(len: usize) -> usize {
     unsafe {
+        // An answer holds each old and new line at most once, one op byte more per line (a line is at least its
+        // two-byte escaped newline), and short headers: 4 * len + 64 KiB is room enough, so it is never moved.
+        core::ptr::write(core::ptr::addr_of_mut!(OUTPUT), Vec::with_capacity(4 * len + 65536));
         let input = &*core::ptr::addr_of!(INPUT);
         let out = &mut *core::ptr::addr_of_mut!(OUTPUT);
-        out.clear();
-        out.reserve(len / 2 + 1024);
         tick(0);
         let cases = parse_cases(&input[..len]);
         tick(1);
-        let mut w = Work::new();
+        let mark = TOP;
         out.push(b'[');
         for (i, c) in cases.iter().enumerate() {
             if i > 0 {
                 out.push(b',');
             }
             out.push(b'"');
+            TOP = mark;
+            LAST = 0;
+            let mut w = Work::new();
             w.answer(input, c.0, c.1, c.2, c.3, out);
+            core::mem::forget(w);
             out.push(b'"');
         }
         out.push(b']');

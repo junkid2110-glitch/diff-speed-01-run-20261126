@@ -15,6 +15,8 @@ An exact, faster drop-in for makefun-diff 1.0.0's line diff, byte-identical on e
   script. Every state on the reference's path has d + h <= D <= U, and a dropped neighbour can only lose a comparison,
   so the chosen path is unchanged. Keeping a state is always safe, so the bound is only tested at the two edges of
   each level's window. Lines found on one side only are set aside before the search.
+- **Few cold pages.** A bump arena grows WebAssembly memory in large steps and is reset for each case, so every case
+  reuses the pages the one before it touched.
 - **Lean start.** `main.ts` is one `require` of `diff.cjs`, and V8 compiles the module with its baseline compiler
   only: on a single run its fast compile costs less CPU than optimized code would save.
 
