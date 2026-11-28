@@ -56,10 +56,17 @@ unsafe fn arena_room(e: usize) -> bool {
     true
 }
 
+extern "C" {
+    /// The linker's start of the heap: the module's memory above its data and stack.
+    static __heap_base: u8;
+}
+
 unsafe fn arena_reset_all() {
     if BASE == 0 {
-        BASE = core::arch::wasm32::memory_size(0) * PAGE;
-        END = BASE;
+        // The module declares all the memory a run needs up front (--initial-memory, .cargo/config.toml), so the
+        // arena starts at the heap base and memory.grow, and the GC V8 runs on external memory growth, is avoided.
+        BASE = (core::ptr::addr_of!(__heap_base) as usize + 15) & !15;
+        END = core::arch::wasm32::memory_size(0) * PAGE;
     }
     TOP = BASE;
     LAST = 0;
@@ -132,15 +139,15 @@ pub extern "C" fn output_ptr() -> *const u8 {
 #[no_mangle]
 pub extern "C" fn solve(len: usize) -> usize {
     unsafe {
-        // An answer holds each old and new line at most once, one op byte more per line (a line is at least its
-        // two-byte escaped newline), and short headers: 4 * len + 64 KiB is room enough, so it is never moved.
-        core::ptr::write(core::ptr::addr_of_mut!(OUTPUT), Vec::with_capacity(4 * len + 65536));
+        // Room for answers about a quarter of the input's size and more; answer() moves the output to a larger
+        // block in the rare case one would not fit (and the next cases' arena then starts above that block).
+        core::ptr::write(core::ptr::addr_of_mut!(OUTPUT), Vec::with_capacity(len / 2 + (1 << 20)));
         let input = &*core::ptr::addr_of!(INPUT);
         let out = &mut *core::ptr::addr_of_mut!(OUTPUT);
         tick(0);
         let cases = parse_cases(&input[..len]);
         tick(1);
-        let mark = TOP;
+        let mut mark = TOP;
         out.push(b'[');
         for (i, c) in cases.iter().enumerate() {
             if i > 0 {
@@ -152,6 +159,10 @@ pub extern "C" fn solve(len: usize) -> usize {
             let mut w = Work::new();
             w.answer(input, c.0, c.1, c.2, c.3, out);
             core::mem::forget(w);
+            let end = out.as_ptr() as usize + out.capacity();
+            if end > mark {
+                mark = end;
+            }
             out.push(b'"');
         }
         out.push(b']');
@@ -588,6 +599,14 @@ impl Work {
             }
         }
 
+        // Room for this answer (and the few bytes around it): each old line at most once, each new line at most
+        // once, each with an op byte, its escaped newline and a possible "%" line, plus the header and hunk lines.
+        let need = (oe - os) + (ne - ns) + 6 * (n + m) + 64 * hs.len() + 160;
+        if out.capacity() - out.len() < need {
+            let mut moved: Vec<u8> = Vec::with_capacity((2 * out.capacity()).max(out.len() + need));
+            moved.extend_from_slice(out);
+            *out = moved;
+        }
         out.extend_from_slice(b"makefun-diff/1 old=");
         push_num(out, n as u32);
         out.extend_from_slice(b" new=");
@@ -841,11 +860,12 @@ impl Work {
         let m = b.len() as i32;
         let off = (n + m + 2) as usize;
         let vlen = 2 * off + 3;
-        self.v.clear();
-        self.v.resize(vlen, DEAD);
-        self.trace.clear();
-        self.level_lo.clear();
-        self.level_start.clear();
+        // Fresh buffers, the trace allocated last: it is the only one that grows during the search, so the arena
+        // extends it in place instead of copying it to a new block each time it fills.
+        self.v = vec![DEAD; vlen];
+        self.level_lo = Vec::with_capacity(u.max(0) as usize + 2);
+        self.level_start = Vec::with_capacity(u.max(0) as usize + 2);
+        self.trace = Vec::with_capacity(1 << 16);
         let v = &mut self.v;
         let trace = &mut self.trace;
         let (hx, hy) = (bd.hx, bd.hy);
