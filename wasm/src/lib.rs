@@ -453,7 +453,6 @@ struct Work {
     table: Vec<u64>, // (tag << 32) | (id + 1), 0 empty
     rep: Vec<u64>, // per id: its first line, (start << 32) | (nl << 31) | end
     v: Vec<i32>,
-    trace: Vec<i32>,
     level_lo: Vec<i32>,
     level_start: Vec<u32>,
     dv: Vec<i32>,
@@ -471,7 +470,6 @@ impl Work {
             table: Vec::new(),
             rep: Vec::new(),
             v: Vec::new(),
-            trace: Vec::new(),
             level_lo: Vec::new(),
             level_start: Vec::new(),
             dv: Vec::new(),
@@ -854,8 +852,17 @@ impl Work {
         max
     }
 
-    /// The reference's greedy Myers search of a into b, pruned by d + h > u; None when u was too small.
+    /// The reference's greedy Myers search of a into b, pruned by d + h > u; None when u was too small. Each
+    /// level's values are kept for the traceback, two bytes each when every x fits (half the memory to touch).
     fn search(&mut self, a: &[u32], b: &[u32], bd: &Bounds, u: i32) -> Option<Vec<(u32, u32, u32)>> {
+        if a.len() < 0xFFFF {
+            self.search_t::<u16>(a, b, bd, u)
+        } else {
+            self.search_t::<i32>(a, b, bd, u)
+        }
+    }
+
+    fn search_t<T: Cell>(&mut self, a: &[u32], b: &[u32], bd: &Bounds, u: i32) -> Option<Vec<(u32, u32, u32)>> {
         let n = a.len() as i32;
         let m = b.len() as i32;
         let off = (n + m + 2) as usize;
@@ -865,9 +872,9 @@ impl Work {
         self.v = vec![DEAD; vlen];
         self.level_lo = Vec::with_capacity(u.max(0) as usize + 2);
         self.level_start = Vec::with_capacity(u.max(0) as usize + 2);
-        self.trace = Vec::with_capacity(1 << 16);
+        let mut trace_v: Vec<T> = Vec::with_capacity(1 << 16);
         let v = &mut self.v;
-        let trace = &mut self.trace;
+        let trace = &mut trace_v;
         let (hx, hy) = (bd.hx, bd.hy);
         let nm2 = n + m;
 
@@ -878,7 +885,7 @@ impl Work {
         v[off] = x;
         self.level_lo.push(0);
         self.level_start.push(0);
-        trace.push(x);
+        trace.push(T::put(x));
         let mut found: i32 = -1;
         let mut found_k: i32 = 0;
         if x >= n && x >= m {
@@ -927,7 +934,7 @@ impl Work {
                     if (x >= n) & (y >= m) {
                         unsafe {
                             *vp.add(ki) = val;
-                            *tp.add(t) = val;
+                            *tp.add(t) = T::put(val);
                         }
                         t += 1;
                         found = d;
@@ -937,7 +944,7 @@ impl Work {
                 }
                 unsafe {
                     *vp.add(ki) = val;
-                    *tp.add(t) = val;
+                    *tp.add(t) = T::put(val);
                 }
                 t += 1;
                 k += 2;
@@ -962,20 +969,20 @@ impl Work {
             let mut kl = nlo;
             while kl <= nhi {
                 let i = base + ((kl - nlo) >> 1) as usize;
-                if !over(kl, trace[i]) {
+                if !over(kl, trace[i].get()) {
                     break;
                 }
-                trace[i] = DEAD;
+                trace[i] = T::put(DEAD);
                 v[(off as i32 + kl) as usize] = DEAD;
                 kl += 2;
             }
             let mut kh = nhi;
             while kh > kl {
                 let i = base + ((kh - nlo) >> 1) as usize;
-                if !over(kh, trace[i]) {
+                if !over(kh, trace[i].get()) {
                     break;
                 }
-                trace[i] = DEAD;
+                trace[i] = T::put(DEAD);
                 v[(off as i32 + kh) as usize] = DEAD;
                 kh -= 2;
             }
@@ -1004,7 +1011,7 @@ impl Work {
             let s = self.level_start[d as usize];
             let e = if (d as usize) + 1 < levels { self.level_start[d as usize + 1] } else { tlen };
             if s + i < e {
-                self.trace[(s + i) as usize]
+                trace[(s + i) as usize].get()
             } else {
                 DEAD
             }
@@ -1036,6 +1043,38 @@ impl Work {
         }
         snakes.reverse();
         Some(snakes)
+    }
+}
+
+/// A traced value: an x, or DEAD.
+trait Cell: Copy {
+    fn put(v: i32) -> Self;
+    fn get(self) -> i32;
+}
+
+impl Cell for i32 {
+    #[inline(always)]
+    fn put(v: i32) -> i32 {
+        v
+    }
+    #[inline(always)]
+    fn get(self) -> i32 {
+        self
+    }
+}
+
+impl Cell for u16 {
+    #[inline(always)]
+    fn put(v: i32) -> u16 {
+        v as u16 // DEAD (-1) becomes 0xFFFF, above any x
+    }
+    #[inline(always)]
+    fn get(self) -> i32 {
+        if self == 0xFFFF {
+            DEAD
+        } else {
+            self as i32
+        }
     }
 }
 
