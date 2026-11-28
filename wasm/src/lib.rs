@@ -319,6 +319,35 @@ fn hash_line(b: &[u8], s: usize, e: usize, flag: u8) -> u64 {
     h ^ (h >> 32)
 }
 
+/// Whether two packed lines, (start << 32) | (nl << 31) | end, are the same bytes and the same ending.
+#[inline(always)]
+fn same_line(b: &[u8], x: u64, y: u64) -> bool {
+    let (xs, xe) = ((x >> 32) as usize, (x as u32 & 0x7fff_ffff) as usize);
+    let (ys, ye) = ((y >> 32) as usize, (y as u32 & 0x7fff_ffff) as usize);
+    let len = xe - xs;
+    if (x as u32 >> 31) != (y as u32 >> 31) || len != ye - ys {
+        return false;
+    }
+    let p = b.as_ptr();
+    unsafe {
+        if len < 8 {
+            if len == 0 {
+                return true;
+            }
+            let m = u64::MAX >> (64 - 8 * len);
+            return (load8(p.add(xs)) ^ load8(p.add(ys))) & m == 0;
+        }
+        let mut i = 0;
+        while i + 8 <= len {
+            if load8(p.add(xs + i)) != load8(p.add(ys + i)) {
+                return false;
+            }
+            i += 8;
+        }
+        load8(p.add(xe - 8)) == load8(p.add(ye - 8))
+    }
+}
+
 struct Work {
     a_s: Vec<u32>,
     a_e: Vec<u32>,
@@ -327,9 +356,7 @@ struct Work {
     b_e: Vec<u32>,
     b_nl: Vec<u8>,
     table: Vec<u64>, // (tag << 32) | (id + 1), 0 empty
-    rep_s: Vec<u32>,
-    rep_e: Vec<u32>,
-    rep_nl: Vec<u8>,
+    rep: Vec<u64>, // per id: its first line, (start << 32) | (nl << 31) | end
     v: Vec<i32>,
     trace: Vec<i32>,
     level_lo: Vec<i32>,
@@ -347,9 +374,7 @@ impl Work {
             b_e: Vec::new(),
             b_nl: Vec::new(),
             table: Vec::new(),
-            rep_s: Vec::new(),
-            rep_e: Vec::new(),
-            rep_nl: Vec::new(),
+            rep: Vec::new(),
             v: Vec::new(),
             trace: Vec::new(),
             level_lo: Vec::new(),
@@ -364,21 +389,19 @@ impl Work {
         let h = hash_line(b, s as usize, e as usize, nl);
         let tag = h >> 32;
         let mut p = (h as usize) & mask;
+        let key = ((s as u64) << 32) | (e as u64) | ((nl as u64) << 31);
         loop {
-            let t = self.table[p];
+            let t = unsafe { *self.table.get_unchecked(p) };
             if t == 0 {
-                let id = self.rep_s.len() as u32;
-                self.rep_s.push(s);
-                self.rep_e.push(e);
-                self.rep_nl.push(nl);
-                self.table[p] = (tag << 32) | (id as u64 + 1);
+                let id = self.rep.len() as u32;
+                self.rep.push(key);
+                unsafe { *self.table.get_unchecked_mut(p) = (tag << 32) | (id as u64 + 1) };
                 return id;
             }
             if (t >> 32) == tag {
                 let id = (t as u32) - 1;
-                let rs = self.rep_s[id as usize] as usize;
-                let re = self.rep_e[id as usize] as usize;
-                if self.rep_nl[id as usize] == nl && re - rs == (e - s) as usize && b[rs..re] == b[s as usize..e as usize] {
+                let r = unsafe { *self.rep.get_unchecked(id as usize) };
+                if same_line(b, r, key) {
                     return id;
                 }
             }
@@ -407,9 +430,8 @@ impl Work {
         }
         self.table.clear();
         self.table.resize(cap, 0);
-        self.rep_s.clear();
-        self.rep_e.clear();
-        self.rep_nl.clear();
+        self.rep.clear();
+        self.rep.reserve(n + m);
         let mask = cap - 1;
         let mut ia: Vec<u32> = Vec::with_capacity(n);
         for i in 0..n {
@@ -549,7 +571,7 @@ impl Work {
     fn middle(&mut self, am: &[u32], bm: &[u32]) -> Vec<(u32, u32, u32)> {
         let nn = am.len();
         let mm = bm.len();
-        let ids = self.rep_s.len();
+        let ids = self.rep.len();
         let mut cnt_a = vec![0u32; ids];
         let mut cnt_b = vec![0u32; ids];
         for &v in am {
@@ -577,6 +599,7 @@ impl Work {
         }
         let n2 = a2.len();
         let m2 = b2.len();
+        tick(8);
 
         // pairs of lines unique to both texts, and the longest increasing chain starting at each
         let mut pos_a = vec![0u32; ids];
@@ -633,6 +656,7 @@ impl Work {
             rb[j] = rb[j + 1] + if fy[j] == 0 { 1 } else { 0 };
         }
 
+        tick(9);
         // an upper bound: a script keeping a longest chain of unique pairs, each gap edited optimally
         let mut u: i64 = 0;
         {
@@ -767,11 +791,13 @@ impl Work {
             trace.reserve(((nhi - nlo) / 2 + 2) as usize);
             self.level_lo.push(nlo);
             self.level_start.push(trace.len() as u32);
-            let mut new_lo = i32::MAX;
-            let mut new_hi = i32::MIN;
+            let new_lo;
+            let new_hi;
             v[(off as i32 + nlo - 1) as usize] = DEAD;
             v[(off as i32 + nhi + 1) as usize] = DEAD;
-            // Branch-free over the level: selects in place of the deletion/insertion choice and the pruning test.
+            // Every state of the level, unpruned; then the window is trimmed from both ends while d + h > u.
+            // Keeping a state that could have been dropped never changes the path (only dropping a state on it
+            // could), so the bound is only tested at the edges.
             let base = trace.len();
             let tp = trace.as_mut_ptr();
             let mut t = base;
@@ -781,44 +807,76 @@ impl Work {
             while k <= nhi {
                 let ki = (off as i32 + k) as usize;
                 let (r, ad) = unsafe { (*vp.add(ki - 1), *vp.add(ki + 1)) };
-                // DEAD is -1: as u32 it is never below n or m
+                // DEAD is -1: as u32 it is never below n
                 let by_del = if (r as u32) < (n as u32) { r + 1 } else { -2 };
                 let by_ins = if ad >= 0 && ad - k - 1 < m { ad } else { -2 };
                 let x0 = if by_del >= by_ins { by_del } else { by_ins };
-                let alive = x0 >= 0;
-                let mut x = if alive { x0 } else { 0 };
-                let mut y = x - k;
-                if alive {
+                let mut val = DEAD;
+                if x0 >= 0 {
+                    let mut x = x0;
+                    let mut y = x - k;
                     while x < n && y < m && unsafe { *ap.add(x as usize) == *bp.add(y as usize) } {
                         x += 1;
                         y += 1;
                     }
+                    val = x;
+                    if (x >= n) & (y >= m) {
+                        unsafe {
+                            *vp.add(ki) = val;
+                            *tp.add(t) = val;
+                        }
+                        t += 1;
+                        found = d;
+                        found_k = k;
+                        break;
+                    }
                 }
-                let xs = if alive { x as usize } else { 0 };
-                let ys = if alive && y >= 0 { y as usize } else { 0 };
-                let (px, py) = unsafe { (*hx.get_unchecked(xs), *hy.get_unchecked(ys)) };
-                let (l1, l2) = (px as u32 as i32, py as u32 as i32);
-                let (r1, r2) = ((px >> 32) as i32, (py >> 32) as i32);
-                let l = if l1 < l2 { l1 } else { l2 };
-                let rr = if r1 < r2 { r1 } else { r2 };
-                let h = nm2 - x - y - 2 * (l + rr);
-                let keep = alive & (d + h <= u);
-                let val = if keep { x } else { DEAD };
-                new_lo = if keep && k < new_lo { k } else { new_lo };
-                new_hi = if keep { k } else { new_hi };
                 unsafe {
                     *vp.add(ki) = val;
                     *tp.add(t) = val;
                 }
                 t += 1;
-                if keep & (x >= n) & (y >= m) {
-                    found = d;
-                    found_k = k;
-                    break;
-                }
                 k += 2;
             }
             unsafe { trace.set_len(t) };
+            if found >= 0 {
+                break;
+            }
+            // trim the window's edges
+            let over = |k: i32, x: i32| -> bool {
+                if x == DEAD {
+                    return true;
+                }
+                let y = x - k;
+                let (px, py) = unsafe { (*hx.get_unchecked(x as usize), *hy.get_unchecked(y as usize)) };
+                let (l1, l2) = (px as u32 as i32, py as u32 as i32);
+                let (r1, r2) = ((px >> 32) as i32, (py >> 32) as i32);
+                let l = if l1 < l2 { l1 } else { l2 };
+                let rr = if r1 < r2 { r1 } else { r2 };
+                d + (nm2 - x - y - 2 * (l + rr)) > u
+            };
+            let mut kl = nlo;
+            while kl <= nhi {
+                let i = base + ((kl - nlo) >> 1) as usize;
+                if !over(kl, trace[i]) {
+                    break;
+                }
+                trace[i] = DEAD;
+                v[(off as i32 + kl) as usize] = DEAD;
+                kl += 2;
+            }
+            let mut kh = nhi;
+            while kh > kl {
+                let i = base + ((kh - nlo) >> 1) as usize;
+                if !over(kh, trace[i]) {
+                    break;
+                }
+                trace[i] = DEAD;
+                v[(off as i32 + kh) as usize] = DEAD;
+                kh -= 2;
+            }
+            new_lo = kl;
+            new_hi = if kl <= nhi { kh } else { i32::MIN };
             if found >= 0 {
                 break;
             }

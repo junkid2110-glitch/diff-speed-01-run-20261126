@@ -13,8 +13,10 @@ An exact, faster drop-in for makefun-diff 1.0.0's line diff, byte-identical on e
   either end, no edge pruning), dropping a state only when d + h > U: h is a lower bound on the edits left (the
   longest chain of lines unique to both texts, plus the other matchable lines), and U is the cost of a real anchored
   script. Every state on the reference's path has d + h <= D <= U, and a dropped neighbour can only lose a comparison,
-  so the chosen path is unchanged. Lines found on one side only are set aside before the search.
-- **Lean start.** `main.ts` is one `require` of `diff.cjs`, and V8 compiles the module once with its optimizing tier.
+  so the chosen path is unchanged. Keeping a state is always safe, so the bound is only tested at the two edges of
+  each level's window. Lines found on one side only are set aside before the search.
+- **Lean start.** `main.ts` is one `require` of `diff.cjs`, and V8 compiles the module with its baseline compiler
+  only: on a single run its fast compile costs less CPU than optimized code would save.
 
 Build the module: `cd wasm && cargo build --release --target wasm32-unknown-unknown && cp target/wasm32-unknown-unknown/release/fastdiff.wasm ..`
 

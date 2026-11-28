@@ -3,9 +3,9 @@
 // answers every case there (makefun-diff 1.0.0's answers), and writes /output/answers.json from its memory.
 // MAKEFUN_INPUT_DIR and MAKEFUN_OUTPUT_DIR stand in for /input and /output outside a container. MIT licence.
 const fs = require('fs');
-// --no-incremental-marking as the house baseline runs; --no-liftoff compiles fastdiff.wasm once with the optimizing
-// compiler (no baseline code to tier up from, so no background recompilation).
-require('v8').setFlagsFromString('--no-incremental-marking --no-liftoff');
+// --no-incremental-marking as the house baseline runs; --liftoff-only compiles fastdiff.wasm with V8's baseline
+// compiler alone: its fast compile costs less CPU than optimized code would save on one run, and nothing tiers up.
+require('v8').setFlagsFromString('--no-incremental-marking --liftoff-only');
 const w = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(__dirname + '/fastdiff.wasm')), {}).exports;
 const fd = fs.openSync((process.env.MAKEFUN_INPUT_DIR || '/input') + '/cases.json', 'r');
 const len = fs.fstatSync(fd).size;
