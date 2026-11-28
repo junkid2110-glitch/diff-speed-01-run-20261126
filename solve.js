@@ -36,11 +36,16 @@ function search(A, B, n, m, uA, uB, U) {
   const levelStart = [];
   let tlen = 0;
 
+  // h: lower bound on the edits left from (x, y). n - x + m - y minus twice an upper bound on the lines still
+  // keepable: the longest chain of lines unique to both texts (Lx, Ly) plus the other matchable lines (RA, RB).
+  const Lx = uA[0];
+  const Ly = uA[1];
+  const RA = uB[0];
+  const RB = uB[1];
   const h = (x, y) => {
-    const ua = uA[x];
-    const ub = uB[y];
-    const r = n - x - ua - (m - y - ub);
-    return ua + ub + (r < 0 ? -r : r);
+    const l = Lx[x] < Ly[y] ? Lx[x] : Ly[y];
+    const r = RA[x] < RB[y] ? RA[x] : RB[y];
+    return n - x + (m - y) - 2 * (l + r);
   };
 
   // d = 0
@@ -146,6 +151,40 @@ function search(A, B, n, m, uA, uB, U) {
   return out;
 }
 
+/** The edit distance between A[a0..a1) and B[b0..b1) (plain Myers, distance only). */
+let vbuf = new Int32Array(1024);
+function distance(A, a0, a1, B, b0, b1) {
+  while (a0 < a1 && b0 < b1 && A[a0] === B[b0]) {
+    a0++;
+    b0++;
+  }
+  while (a0 < a1 && b0 < b1 && A[a1 - 1] === B[b1 - 1]) {
+    a1--;
+    b1--;
+  }
+  const n = a1 - a0;
+  const m = b1 - b0;
+  if (n === 0 || m === 0) return n + m;
+  const max = n + m;
+  if (vbuf.length < 2 * max + 3) vbuf = new Int32Array(2 * max + 3);
+  const V = vbuf;
+  const off = max + 1;
+  V[off + 1] = 0;
+  for (let d = 0; d <= max; d++) {
+    for (let k = -d; k <= d; k += 2) {
+      let x = k === -d || (k !== d && V[off + k - 1] < V[off + k + 1]) ? V[off + k + 1] : V[off + k - 1] + 1;
+      let y = x - k;
+      while (x < n && y < m && A[a0 + x] === B[b0 + y]) {
+        x++;
+        y++;
+      }
+      V[off + k] = x;
+      if (x >= n && y >= m) return d;
+    }
+  }
+  return max;
+}
+
 function written(op, line) {
   return line.charCodeAt(line.length - 1) === 10 ? op + line : op + line + '\n%\n';
 }
@@ -192,19 +231,87 @@ export function run(input) {
     B[i] = v;
     cntB[v]++;
   }
-  // unmatchable suffix counts: uA[x] = lines of A[x..N) whose id never occurs in B
-  const uA = new Int32Array(N + 1);
-  for (let i = N - 1; i >= 0; i--) uA[i] = uA[i + 1] + (cntB[A[i]] === 0 ? 1 : 0);
-  const uB = new Int32Array(M + 1);
-  for (let i = M - 1; i >= 0; i--) uB[i] = uB[i + 1] + (cntA[B[i]] === 0 ? 1 : 0);
+  // Lines whose id never occurs on the other side are always deleted (or inserted); they are dropped before the
+  // search and the kept pairs are mapped back.
+  const ia = new Int32Array(N);
+  const ib = new Int32Array(M);
+  let n2 = 0;
+  let m2 = 0;
+  for (let i = 0; i < N; i++) if (cntB[A[i]] > 0) ia[n2++] = i;
+  for (let j = 0; j < M; j++) if (cntA[B[j]] > 0) ib[m2++] = j;
+  const A2 = new Int32Array(n2);
+  const B2 = new Int32Array(m2);
+  for (let i = 0; i < n2; i++) A2[i] = A[ia[i]];
+  for (let j = 0; j < m2; j++) B2[j] = B[ib[j]];
 
-  let snakes = null;
-  const h0 = uA[0] + uB[0] + Math.abs(N - uA[0] - (M - uB[0]));
-  let U = h0 + Math.max(16, h0 >> 1);
-  for (;;) {
-    snakes = search(A, B, N, M, uA, uB, U);
-    if (snakes !== null) break;
-    U = U * 2;
+  // Lines unique to both texts: their pairs, and f = the longest increasing chain of pairs starting at each.
+  const posA = new Int32Array(cntA.length);
+  for (let i = 0; i < n2; i++) posA[A2[i]] = i;
+  const pj = new Int32Array(n2).fill(-1);
+  for (let j = 0; j < m2; j++) {
+    const v = B2[j];
+    if (cntA[v] === 1 && cntB[v] === 1) pj[posA[v]] = j;
+  }
+  const tails = new Int32Array(n2 + 1);
+  let tl = 0;
+  const Lx = new Int32Array(n2 + 1);
+  const fy = new Int32Array(m2 + 1);
+  for (let i = n2 - 1; i >= 0; i--) {
+    Lx[i] = Lx[i + 1];
+    const j = pj[i];
+    if (j < 0) continue;
+    let l = 0;
+    let r = tl;
+    while (l < r) {
+      const mid = (l + r) >> 1;
+      if (tails[mid] > j) l = mid + 1;
+      else r = mid;
+    }
+    if (l === tl) tails[tl++] = j;
+    else if (tails[l] < j) tails[l] = j;
+    if (l + 1 > Lx[i]) Lx[i] = l + 1;
+    fy[j] = l + 1;
+  }
+  const Ly = new Int32Array(m2 + 1);
+  for (let j = m2 - 1; j >= 0; j--) Ly[j] = fy[j] > Ly[j + 1] ? fy[j] : Ly[j + 1];
+  const RA = new Int32Array(n2 + 1);
+  for (let i = n2 - 1; i >= 0; i--) RA[i] = RA[i + 1] + (pj[i] < 0 ? 1 : 0);
+  const RB = new Int32Array(m2 + 1);
+  for (let j = m2 - 1; j >= 0; j--) RB[j] = RB[j + 1] + (fy[j] === 0 ? 1 : 0);
+
+  // An upper bound on the distance: the cost of a real script that keeps a longest chain of unique pairs and
+  // edits each gap between them optimally. The search with this bound is exact (it is at least the distance).
+  let U = 0;
+  {
+    let need = tl;
+    let pi = 0;
+    let pjj = 0;
+    for (let i = 0; i < n2 && need > 0; i++) {
+      const j = pj[i];
+      if (j >= pjj && fy[j] === need && j >= 0) {
+        U += distance(A2, pi, i, B2, pjj, j);
+        pi = i + 1;
+        pjj = j + 1;
+        need--;
+      }
+    }
+    U += distance(A2, pi, n2, B2, pjj, m2);
+  }
+  let r2 = search(A2, B2, n2, m2, [Lx, Ly], [RA, RB], U);
+  while (r2 === null) {
+    U = U * 2 + 1;
+    r2 = search(A2, B2, n2, m2, [Lx, Ly], [RA, RB], U);
+  }
+  // map kept pairs back to the middle's coordinates, merging adjacent ones into stretches
+  const snakes = [];
+  for (let t = 0; t < r2.length; t += 3) {
+    for (let q = 0; q < r2[t + 2]; q++) {
+      const x = ia[r2[t] + q];
+      const y = ib[r2[t + 1] + q];
+      const L = snakes.length;
+      if (L > 0 && snakes[L - 3] + snakes[L - 1] === x && snakes[L - 2] + snakes[L - 1] === y) snakes[L - 1]++;
+      else snakes.push(x, y, 1);
+    }
   }
 
   // kept stretches in whole-text coordinates
