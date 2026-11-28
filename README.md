@@ -4,10 +4,19 @@
 [![rank](https://make.fun/badge/diff-speed-01-run-20261126/junkid2110-glitch/diff-speed-01-run-20261126/rank.svg)](https://make.fun/bounty/diff-speed-01-run-20261126/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=diff-speed-01-run-20261126)
 [![reward](https://make.fun/badge/diff-speed-01-run-20261126/junkid2110-glitch/diff-speed-01-run-20261126/reward.svg)](https://make.fun/bounty/diff-speed-01-run-20261126?utm_source=github&utm_medium=readme&utm_campaign=diff-speed-01-run-20261126)
 
-An exact, faster drop-in for makefun-diff 1.0.0's line diff. Lines become integer ids, lines found on one side only are
-set aside, and the same greedy Myers search (deletion wins ties, no edge pruning) runs on typed arrays. States are
-dropped only when a lower bound (the longest chain of lines unique to both texts) and an exact upper bound (an
-anchored script's cost) prove they cannot lie on the path the reference picks, so every answer is byte-identical.
+An exact, faster drop-in for makefun-diff 1.0.0's line diff, byte-identical on every input.
+
+- **Bytes in, bytes out.** `fastdiff.wasm` (Rust, `wasm/src/lib.rs`, SIMD128) reads `cases.json` as it is: it cuts lines
+  at their escaped newlines, hashes them to ids, and copies them back out unchanged into `answers.json`. The input is
+  written by `JSON.stringify`, so equal lines have equal escaped bytes.
+- **The same search, provably pruned.** It runs makefun-diff's greedy Myers search (deletion wins ties, no move past
+  either end, no edge pruning), dropping a state only when d + h > U: h is a lower bound on the edits left (the
+  longest chain of lines unique to both texts, plus the other matchable lines), and U is the cost of a real anchored
+  script. Every state on the reference's path has d + h <= D <= U, and a dropped neighbour can only lose a comparison,
+  so the chosen path is unchanged. Lines found on one side only are set aside before the search.
+- **Lean start.** `main.ts` is one `require` of `diff.cjs`, and V8 compiles the module once with its optimizing tier.
+
+Build the module: `cd wasm && cargo build --release --target wasm32-unknown-unknown && cp target/wasm32-unknown-unknown/release/fastdiff.wasm ..`
 
 ## Run it
 
